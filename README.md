@@ -5,7 +5,9 @@
 `palette-quant` quantizes images to a fixed palette (PICO-8, Game Boy, Endesga-32, your own
 `.gpl`/`.hex`, or N colours extracted from the image itself) and dithers with ordered Bayer or
 Floyd–Steinberg. Pure Python standard library: `zlib` and `struct` do the PNG work, so the tool
-runs anywhere Python 3.9 runs — CI, a game-jam laptop, a build script.
+runs anywhere Python 3.9 runs — CI, a game-jam laptop, a build script. Colours can be matched in
+sRGB or in perceptually uniform **OKLab** (`--metric oklab`), and every PNG chunk CRC32 is
+checked on read, so a damaged file fails with a message instead of turning into wrong pixels.
 
 | Original | Endesga-32, Floyd–Steinberg |
 | --- | --- |
@@ -80,6 +82,9 @@ palette-quant quantize sprites/*.png --palette gameboy --out build/sprites/
 # 8-bit indexed PNG instead of RGBA, and a palette sheet
 palette-quant quantize sprite.png --palette pico8 --format indexed \
       --out sprite-indexed.png --swatch-out pico8.png
+
+# perceptual colour matching (dark blues, purples and greens land closer to how they look)
+palette-quant quantize sprite.png --palette pico8 --metric oklab --out sprite-oklab.png
 ```
 
 Single image: `--out` ending in `.png` is the output file. Anything else is treated as a
@@ -109,6 +114,25 @@ colour; `--json` gives the same as JSON for scripts.
 
 Duplicates are dropped, order is kept, and more than 256 colours is an error (an 8-bit PNG
 cannot index them).
+
+## Colour metrics
+
+`--metric` decides what "nearest colour" means.
+
+| `--metric` | Distance | Notes |
+| --- | --- | --- |
+| `rgb` (default) | plain squared sRGB distance | fastest, matches the numbers in the file; what most pixel tools do |
+| `weighted` | sRGB with channel weights 2/4/3 (R/G/B) | a cheap nod to green's weight in perceived brightness |
+| `oklab` | Euclidean distance in OKLab | perceptually uniform; costs a `cbrt`-based conversion per new colour |
+
+OKLab (2020) converts each 8-bit sRGB colour with the standard pipeline: sRGB →
+linear sRGB → LMS → cube root → Lab, so distance tracks how different two colours *look*. It
+matters most in the dark end, where sRGB distance lies: with the palette `#000000` + `#141414`, a
+very dark blue `#00001c` is nearer to black in raw sRGB numbers (28² = 784 vs 864), but OKLab
+picks the dark grey, because the blue's lightness sits much closer to 20 than to 0.
+
+Dithering still diffuses the error in sRGB — the choice of palette entry is what changes. Palette
+conversions are cached per unique colour, so the cost is close to the `rgb` metric on flat art.
 
 ## Dithering
 
@@ -174,15 +198,26 @@ Read: colour types 0 (grayscale), 2 (RGB), 3 (indexed), 4 (grayscale+alpha), 6 (
 1/2/4/8/16; all five filter types; Adam7 interlacing; `tRNS` for palette, gray and RGB; `gAMA` is
 reported.
 
+Every chunk's CRC32 is recomputed while reading and compared with the stored value. A mismatch
+stops with
+
+```console
+palette-quant: error: CRC32 mismatch in 'IDAT' chunk: stored 0x1a2b3c4d, computed 0x5e6f7a8b; the file is damaged (pass --ignore-crc to decode it anyway)
+```
+
+so a truncated download, a half-written file or a bad disk shows up as an error rather than as a
+pixel-art result in the wrong colours. `--ignore-crc` (on `quantize` and `inspect`) skips the
+check for files you know are damaged but readable. Files this tool writes always carry correct
+CRCs.
+
 Write: 8-bit RGBA (colour type 6) and 8-bit indexed (colour type 3, with `tRNS` when the palette
 carries alpha).
 
 ## Caveats and limits
 
 - **PNG only.** JPEG, GIF, WebP and APNG are not read. Convert first.
-- **Nearest colour is plain sRGB distance.** No gamma-correct or perceptual (OKLab/CIELAB)
-  matching; `--metric weighted` only reweights the channels (2/4/3). Exact palette hits are
-  identical however you measure.
+- **Only three distance metrics.** `rgb`, `weighted` and `oklab`; no CIELAB, no CMC or
+  CIE94, and no colour management (ICC). Exact palette hits are identical however you measure.
 - **16-bit input is reduced to 8-bit by keeping the high byte.** Good enough for palette work,
   not a colour-managed conversion. ICC profiles and gamma are not applied.
 - **Ordered dithering uses one offset for R, G and B.** Some implementations rotate the matrix
@@ -199,14 +234,15 @@ carries alpha).
 - **Pixel loops are pure Python.** About 1–2 s per megapixel with no dithering and 5 s or more
   with Floyd–Steinberg, depending on how many colours the image has; fine for sprites and
   screenshots, slow for a folder of large photos.
-- **CRC values are not verified** while reading (chunk structure is). A corrupt file may decode
-  to wrong pixels instead of failing; re-export it if colours look off.
+- **CRC is a corruption check, not a security boundary.** It catches damaged bytes, but a file
+  can be well-formed and still not be the image you meant; `--ignore-crc` turns the check off
+  deliberately.
 - **Output is capped at 256 palette entries**, the 8-bit indexed limit.
 
 ## Development
 
 ```bash
-python -m pytest        # 208 tests, including PNGs written by pypng and Pillow
+python -m pytest        # 243 tests, including PNGs written by pypng and Pillow
 python -m ruff check .
 python examples/make_demo.py   # regenerate examples/demo*.png
 ```

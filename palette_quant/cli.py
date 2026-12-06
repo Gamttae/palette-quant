@@ -104,7 +104,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--metric",
         choices=list(METRICS),
         default="rgb",
-        help="colour distance for nearest-colour matching (default: rgb)",
+        help="colour distance for nearest-colour matching: rgb, weighted, or oklab "
+        "(perceptual; default: rgb)",
+    )
+    quantize_parser.add_argument(
+        "--ignore-crc",
+        action="store_true",
+        help="decode damaged PNGs without checking chunk CRC32 values",
     )
     quantize_parser.add_argument(
         "--swatch-out", metavar="PATH", help="also export the palette as .png, .gpl or .hex"
@@ -122,6 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--alpha-threshold", type=int, default=128, metavar="N", help="alpha cutoff (default: 128)"
     )
     inspect_parser.add_argument("--top", type=int, default=8, metavar="N", help="rows to show")
+    inspect_parser.add_argument(
+        "--ignore-crc",
+        action="store_true",
+        help="decode damaged PNGs without checking chunk CRC32 values",
+    )
     inspect_parser.add_argument("--json", action="store_true", help="print JSON")
 
     palettes_parser = subparsers.add_parser("palettes", help="list built-in palettes")
@@ -151,7 +162,7 @@ def _target_path(out: str, image_path: str, multiple: bool) -> str:
 def _run_quantize(args: argparse.Namespace) -> int:
     images = []
     for path in args.images:
-        images.append((path, decode_file(path)))
+        images.append((path, decode_file(path, verify_crc=not args.ignore_crc)))
     first = images[0][1]
     palette = validate_palette(_load_palette(args, first))
 
@@ -207,7 +218,7 @@ def _run_quantize(args: argparse.Namespace) -> int:
 
 
 def _run_inspect(args: argparse.Namespace) -> int:
-    image = decode_file(args.image)
+    image = decode_file(args.image, verify_crc=not args.ignore_crc)
     palette = None
     if args.palette or args.palette_file or args.colors is not None:
         palette = validate_palette(_load_palette(args, image))

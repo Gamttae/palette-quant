@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from palette_quant import __version__
 from palette_quant.cli import main
 from palette_quant.palettes import get_preset, parse_hex
 from palette_quant.png import decode_file
@@ -316,4 +317,4 @@ class TestVersion:
         with pytest.raises(SystemExit) as excinfo:
             main(["--version"])
         assert excinfo.value.code == 0
-        assert "palette-quant 0.1.0" in capsys.readouterr().out
+        assert "palette-quant %s" % __version__ in capsys.readouterr().out

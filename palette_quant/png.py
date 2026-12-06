@@ -3,7 +3,8 @@
 Reads every standard colour type (grayscale, RGB, indexed, grayscale+alpha, RGBA),
 bit depth 1-16, with or without Adam7 interlacing. Everything is normalised to 8-bit
 RGBA in memory. Writes 8-bit RGBA and 8-bit indexed PNGs (with a tRNS chunk when the
-palette carries alpha).
+palette carries alpha).  Every chunk's CRC32 is checked while reading, so a damaged
+file fails loudly instead of decoding to wrong pixels.
 """
 
 from __future__ import annotations
@@ -78,7 +79,7 @@ class PNGImage:
         return [self.rgba[y * stride : (y + 1) * stride] for y in range(self.height)]
 
 
-def _read_chunks(data: bytes) -> List[Tuple[bytes, bytes]]:
+def _read_chunks(data: bytes, verify_crc: bool = True) -> List[Tuple[bytes, bytes]]:
     if len(data) < 8:
         raise PNGError("file is too short to be a PNG")
     if not data.startswith(PNG_SIGNATURE):
@@ -92,7 +93,17 @@ def _read_chunks(data: bytes) -> List[Tuple[bytes, bytes]]:
         end = start + length
         if end + 4 > len(data):
             raise PNGError("truncated PNG chunk %r" % ctype.decode("latin-1"))
-        chunks.append((ctype, data[start:end]))
+        payload = data[start:end]
+        if verify_crc:
+            stored = struct.unpack(">I", data[end : end + 4])[0]
+            computed = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+            if stored != computed:
+                raise PNGError(
+                    "CRC32 mismatch in %r chunk: stored 0x%08x, computed 0x%08x; the file is "
+                    "damaged (pass --ignore-crc to decode it anyway)"
+                    % (ctype.decode("latin-1"), stored, computed)
+                )
+        chunks.append((ctype, payload))
         pos = end + 4
         if ctype == b"IEND":
             break
@@ -296,9 +307,9 @@ def _decode_pass(
     return pos - offset
 
 
-def decode_bytes(data: bytes) -> PNGImage:
-    """Decode PNG bytes into 8-bit RGBA."""
-    chunks = _read_chunks(data)
+def decode_bytes(data: bytes, verify_crc: bool = True) -> PNGImage:
+    """Decode PNG bytes into 8-bit RGBA, checking every chunk CRC32 unless told not to."""
+    chunks = _read_chunks(data, verify_crc)
     if chunks[0][0] != b"IHDR":
         raise PNGError("first chunk is not IHDR")
     ihdr = chunks[0][1]
@@ -389,13 +400,13 @@ def decode_bytes(data: bytes) -> PNGImage:
     )
 
 
-def decode_file(path: str) -> PNGImage:
+def decode_file(path: str, verify_crc: bool = True) -> PNGImage:
     try:
         with open(path, "rb") as handle:
             data = handle.read()
     except OSError as exc:
         raise PNGError("could not read %s: %s" % (path, exc)) from None
-    image = decode_bytes(data)
+    image = decode_bytes(data, verify_crc)
     image.file_size = len(data)
     return image
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -26,7 +27,8 @@ BAYER8 = (
     (63, 31, 55, 23, 61, 29, 53, 21),
 )
 DITHER_MODES = ("none", "bayer4", "bayer8", "floyd")
-METRICS = ("rgb", "weighted")
+METRICS = ("rgb", "weighted", "oklab")
+OKLAB = Tuple[float, float, float]
 
 
 def clamp_byte(value: float) -> int:
@@ -44,7 +46,74 @@ def metric_weights(metric: str) -> Tuple[int, int, int]:
         # Rough perceptual weighting (red 2, green 4, blue 3), a common low-cost choice
         # for palette matching without a colour-space round trip.
         return (2, 4, 3)
+    if metric == "oklab":
+        raise PaletteQuantError(
+            "the oklab metric has no channel weights; use nearest_oklab / srgb_to_oklab"
+        )
     raise PaletteQuantError("unknown colour metric %r" % metric)
+
+
+def _srgb_to_linear(value: int) -> float:
+    channel = value / 255.0
+    if channel <= 0.04045:
+        return channel / 12.92
+    return ((channel + 0.055) / 1.055) ** 2.4
+
+
+def srgb_to_oklab(color: Sequence[int]) -> OKLAB:
+    """Convert an 8-bit sRGB colour to OKLab, the perceptual space specified in 2020.
+
+    sRGB -> linear sRGB -> LMS -> cube root -> Lab.  OKLab is perceptually uniform, so a
+    plain Euclidean distance in it tracks how different two colours look, which matters
+    most in dark blues, purples and greens where sRGB distance lies.
+    """
+    red = _srgb_to_linear(int(color[0]))
+    green = _srgb_to_linear(int(color[1]))
+    blue = _srgb_to_linear(int(color[2]))
+    long_ = 0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue
+    medium = 0.2119034982 * red + 0.6806995451 * green + 0.1073969566 * blue
+    short = 0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue
+    long_c = math.copysign(abs(long_) ** (1.0 / 3.0), long_)
+    medium_c = math.copysign(abs(medium) ** (1.0 / 3.0), medium)
+    short_c = math.copysign(abs(short) ** (1.0 / 3.0), short)
+    lightness = 0.2104542553 * long_c + 0.7936177850 * medium_c - 0.0040720468 * short_c
+    axis_a = 1.9779984951 * long_c - 2.4285922050 * medium_c + 0.4505937099 * short_c
+    axis_b = 0.0259040371 * long_c + 0.7827717662 * medium_c - 0.8086757660 * short_c
+    return (lightness, axis_a, axis_b)
+
+
+def oklab_distance(first: Sequence[float], second: Sequence[float]) -> float:
+    """Squared Euclidean distance in OKLab (monotonic with the real distance)."""
+    dl = first[0] - second[0]
+    da = first[1] - second[1]
+    db = first[2] - second[2]
+    return dl * dl + da * da + db * db
+
+
+def nearest_oklab(
+    color: Sequence[int],
+    palette_lab: Sequence[OKLAB],
+    cache: Optional[Dict[Tuple[int, int, int], int]] = None,
+) -> int:
+    """Index of the perceptually closest palette colour, given its precomputed OKLab values."""
+    key = (int(color[0]), int(color[1]), int(color[2]))
+    if cache is not None:
+        found = cache.get(key)
+        if found is not None:
+            return found
+    target = srgb_to_oklab(key)
+    best_index = 0
+    best_distance = None
+    for index, entry in enumerate(palette_lab):
+        distance = oklab_distance(target, entry)
+        if best_distance is None or distance < best_distance:
+            best_distance = distance
+            best_index = index
+            if distance == 0.0:
+                break
+    if cache is not None:
+        cache[key] = best_index
+    return best_index
 
 
 def nearest_index(
@@ -172,6 +241,15 @@ def palette_from_image(image: PNGImage, count: int, alpha_threshold: int = 128) 
     return validate_palette(median_cut(counts, count), max_colors=MAX_COLORS)
 
 
+def _matcher(metric: str, palette: Sequence[RGB]):
+    """Return ``color, cache -> palette index`` for the requested metric."""
+    if metric == "oklab":
+        palette_lab = [srgb_to_oklab(entry) for entry in palette]
+        return lambda color, cache: nearest_oklab(color, palette_lab, cache)
+    weights = metric_weights(metric)
+    return lambda color, cache: nearest_index(color, palette, weights, cache)
+
+
 @dataclass
 class QuantizeResult:
     rgba: bytes
@@ -187,7 +265,7 @@ class QuantizeResult:
 def _floyd(
     image: PNGImage,
     palette: Sequence[RGB],
-    weights: Tuple[int, int, int],
+    matcher,
     strength: float,
     serpentine: bool,
     transparent: bytearray,
@@ -219,7 +297,7 @@ def _floyd(
             red = clamp_byte(source[offset] + current[base])
             green = clamp_byte(source[offset + 1] + current[base + 1])
             blue = clamp_byte(source[offset + 2] + current[base + 2])
-            chosen = nearest_index((red, green, blue), palette, weights, cache)
+            chosen = matcher((red, green, blue), cache)
             target = palette[chosen]
             if (red, green, blue) == target:
                 exact += 1
@@ -268,8 +346,12 @@ def quantize(
         raise PaletteQuantError("--dither-strength must be between 0 and 255")
     if not 0 <= alpha_threshold <= 255:
         raise PaletteQuantError("--alpha-threshold must be between 0 and 255")
-    weights = metric_weights(metric)
+    if metric not in METRICS:
+        raise PaletteQuantError(
+            "unknown colour metric %r; choose one of %s" % (metric, ", ".join(METRICS))
+        )
     palette = validate_palette(palette, max_colors=MAX_COLORS)
+    matcher = _matcher(metric, palette)
 
     width, height = image.width, image.height
     source = image.rgba
@@ -306,7 +388,7 @@ def quantize(
         exact = _floyd(
             image,
             palette,
-            weights,
+            matcher,
             strength,
             serpentine,
             transparent,
@@ -331,7 +413,7 @@ def quantize(
                     red = clamp_byte(red + shift)
                     green = clamp_byte(green + shift)
                     blue = clamp_byte(blue + shift)
-                chosen = nearest_index((red, green, blue), palette, weights, cache)
+                chosen = matcher((red, green, blue), cache)
                 target = palette[chosen]
                 if (red, green, blue) == target:
                     exact += 1
