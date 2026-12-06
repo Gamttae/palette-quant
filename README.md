@@ -196,6 +196,9 @@ carries alpha).
 - **Indexed alpha is binary**, as explained above. One tRNS value per palette entry.
 - **The whole image lives in memory**, and output rows use filter type 0, so files are larger
   than a well-filtered encoder would produce. Palette PNGs are small anyway.
+- **Pixel loops are pure Python.** About 1–2 s per megapixel with no dithering and 5 s or more
+  with Floyd–Steinberg, depending on how many colours the image has; fine for sprites and
+  screenshots, slow for a folder of large photos.
 - **CRC values are not verified** while reading (chunk structure is). A corrupt file may decode
   to wrong pixels instead of failing; re-export it if colours look off.
 - **Output is capped at 256 palette entries**, the 8-bit indexed limit.
